@@ -2,6 +2,8 @@
 leads.txt
 leads.jsonl
 unanswered_questions.jsonl
+*.db
+chat_sessions.db
 __pycache__/
 *.py[cod]
 *$py.class

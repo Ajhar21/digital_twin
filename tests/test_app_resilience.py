@@ -1,126 +1,160 @@
 """
-Offline Unit Tests for LLM Model Failover & 503 Resilience (`tests/test_app_resilience.py`).
+Unit Tests for OpenAI Agent SDK Pipeline & Evaluator Resilience (`tests/test_app_resilience.py`).
 
 Verifies:
-1. Primary model HTTP 503 (`InternalServerError`) fails over immediately to the next fallback model
-   without sleeping.
-2. Non-retryable 4xx errors (`BadRequestError` / `AuthenticationError`) fail fast without cycling
-   models or sleeping.
-3. Total upstream 503 outage across all fallback models degrades gracefully in `guarded_business_chat`
-   to `SAFE_WORK_FALLBACK` instead of crashing the Gradio worker thread.
-4. `get_llm_client()` sets `max_retries=0` to prevent hidden SDK retry multiplication.
+1. Approved replies from the Generator Agent pass the Evaluator audit and return to the visitor.
+2. Rejected candidate replies trigger the Optimizer self-correction loop with compliance critique.
+3. Exhaustion of evaluation retries degrades gracefully to `SAFE_WORK_FALLBACK`.
+4. Upstream API errors degrade gracefully to `SAFE_WORK_FALLBACK` without crashing.
+5. Agent configuration enforces cost-optimized model assignments and tool registrations.
 """
 
 import sys
 
 sys.dont_write_bytecode = True
 
-from types import SimpleNamespace
-from typing import Any
-
-import httpx
-from openai import AuthenticationError, BadRequestError, InternalServerError
+from unittest.mock import MagicMock
 import pytest
 
 import app
 from context import SAFE_WORK_FALLBACK
+from tools import WorkEvaluationResult, record_business_lead, record_unanswered_question
 
 
-def _make_status_error(cls: Any, status_code: int, message: str = "error") -> Any:
-    """Constructs a synthetic OpenAI `APIStatusError` subclass for offline testing."""
-    request = httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")
-    response = httpx.Response(status_code=status_code, request=request, json={"error": {"message": message}})
-    return cls(message=message, response=response, body={"error": {"message": message}})
+def test_openai_agent_configuration() -> None:
+    """Verifies agent models, tools, and output schemas match cost-optimization specs."""
+    assert app.digital_twin_agent.model == app.MODEL_NAME
+    assert app.evaluator_agent.model == app.EVAL_MODEL_NAME
+    assert app.evaluator_agent.output_type == WorkEvaluationResult
+    assert record_business_lead in app.digital_twin_agent.tools
+    assert record_unanswered_question in app.digital_twin_agent.tools
 
 
-def _make_chat_response(content: str, finish_reason: str = "stop") -> Any:
-    """Builds a minimal mock OpenAI ChatCompletion response object."""
-    msg = SimpleNamespace(content=content, tool_calls=None)
-    choice = SimpleNamespace(message=msg, finish_reason=finish_reason)
-    return SimpleNamespace(choices=[choice])
-
-
-def test_client_disables_hidden_sdk_retries(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`get_llm_client()` must set `max_retries=0` to avoid 3x3 retry storms."""
-    monkeypatch.setenv("GOOGLE_API_KEY", "test-key-123")
-    built_client = app.get_llm_client()
-    assert built_client.max_retries == 0
-
-
-def test_503_on_primary_model_fails_over_immediately_without_sleep(
+def test_guarded_business_chat_returns_reply_when_evaluator_approves(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When the first model returns HTTP 503, `call_llm_with_backoff` immediately tries the next model."""
-    monkeypatch.setenv("GEMINI_FALLBACK_MODELS", "gemini-3.1-flash-lite,gemini-3.5-flash-lite,gemini-2.5-flash")
+    """A professional answer approved by the evaluator is returned directly to the visitor."""
+    expected_reply = "Ajhar builds custom LangGraph, n8n, and FastAPI backend automations."
 
-    called_models: list[str] = []
-    slept_durations: list[float] = []
-
-    def fake_create(**kwargs: Any) -> Any:
-        model = kwargs["model"]
-        called_models.append(model)
-        if model == "gemini-3.1-flash-lite":
-            raise _make_status_error(InternalServerError, 503, "Model overloaded")
-        return _make_chat_response("Fast failover reply from healthy model")
-
-    monkeypatch.setattr(app.client.chat.completions, "create", fake_create)
-    monkeypatch.setattr(app.time, "sleep", lambda d: slept_durations.append(d))
-
-    response = app.call_llm_with_backoff(
-        model="gemini-3.1-flash-lite",
-        messages=[{"role": "user", "content": "Hello"}],
-        correlation_id="test503",
+    monkeypatch.setattr(
+        app,
+        "run_generator_agent",
+        lambda message, session=None, correlation_id=None: expected_reply,
+    )
+    monkeypatch.setattr(
+        app,
+        "evaluate_candidate_reply",
+        lambda user_query, candidate_reply, correlation_id=None: WorkEvaluationResult(
+            is_strictly_work_related=True,
+            is_grounded_and_accurate=True,
+            approved=True,
+            reasoning="Grounded and strictly work related.",
+            critique="",
+        ),
     )
 
-    assert response.choices[0].message.content == "Fast failover reply from healthy model"
-    assert called_models == ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]
-    assert slept_durations == []
+    result = app.guarded_business_chat("What are Ajhar's core automation skills?")
+    assert result == expected_reply
 
 
-def test_non_retryable_4xx_fails_fast_without_failover_or_sleep(
+def test_guarded_business_chat_optimizer_self_correction_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """HTTP 400/401 errors must raise immediately on the first call without cycling fallback models."""
-    monkeypatch.setenv("GEMINI_FALLBACK_MODELS", "gemini-3.5-flash-lite,gemini-2.5-flash")
+    """An off-topic candidate reply is rejected and self-corrected via the evaluator critique."""
+    first_bad_reply = "Ajhar likes mozzarella cheese and pizza."
+    second_good_reply = "Ajhar is an AI Automation Engineer specializing in LangGraph and n8n."
 
-    called_models: list[str] = []
-    slept_durations: list[float] = []
+    generator_responses = [first_bad_reply, second_good_reply]
 
-    def fake_create(**kwargs: Any) -> Any:
-        called_models.append(kwargs["model"])
-        raise _make_status_error(AuthenticationError, 401, "Invalid API key")
+    def mock_generator(message: str, session=None, correlation_id=None) -> str:
+        return generator_responses.pop(0)
 
-    monkeypatch.setattr(app.client.chat.completions, "create", fake_create)
-    monkeypatch.setattr(app.time, "sleep", lambda d: slept_durations.append(d))
+    eval_calls: list[str] = []
 
-    with pytest.raises(AuthenticationError):
-        app.call_llm_with_backoff(
-            model="gemini-3.5-flash-lite",
-            messages=[{"role": "user", "content": "Hello"}],
+    def mock_evaluator(user_query: str, candidate_reply: str, correlation_id=None) -> WorkEvaluationResult:
+        eval_calls.append(candidate_reply)
+        if "cheese" in candidate_reply:
+            return WorkEvaluationResult(
+                is_strictly_work_related=False,
+                is_grounded_and_accurate=True,
+                approved=False,
+                reasoning="Violates work-only policy by discussing food/cheese.",
+                critique="Remove all food trivia and discuss AI engineering only.",
+            )
+        return WorkEvaluationResult(
+            is_strictly_work_related=True,
+            is_grounded_and_accurate=True,
+            approved=True,
+            reasoning="Corrected reply is strictly work related.",
+            critique="",
         )
 
-    assert called_models == ["gemini-3.5-flash-lite"]
-    assert slept_durations == []
+    monkeypatch.setattr(app, "run_generator_agent", mock_generator)
+    monkeypatch.setattr(app, "evaluate_candidate_reply", mock_evaluator)
+
+    result = app.guarded_business_chat("Tell me about your background.")
+
+    assert result == second_good_reply
+    assert len(eval_calls) == 2
+    assert eval_calls[0] == first_bad_reply
+    assert eval_calls[1] == second_good_reply
 
 
-def test_total_503_outage_degrades_gracefully_in_guarded_business_chat(
+def test_guarded_business_chat_max_retries_exhaustion_falls_back_to_safe_work(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """If every model in the fallback chain returns 503 across all passes, return `SAFE_WORK_FALLBACK`."""
-    monkeypatch.setenv("GEMINI_FALLBACK_MODELS", "gemini-3.5-flash-lite,gemini-2.5-flash")
+    """If the generator repeatedly fails the evaluator audit across all retries, return SAFE_WORK_FALLBACK."""
+    bad_reply = "Let's talk about recipes and hobbies."
 
-    called_models: list[str] = []
-    slept_durations: list[float] = []
+    monkeypatch.setattr(
+        app,
+        "run_generator_agent",
+        lambda message, session=None, correlation_id=None: bad_reply,
+    )
+    monkeypatch.setattr(
+        app,
+        "evaluate_candidate_reply",
+        lambda user_query, candidate_reply, correlation_id=None: WorkEvaluationResult(
+            is_strictly_work_related=False,
+            is_grounded_and_accurate=False,
+            approved=False,
+            reasoning="Persistent off-topic violation.",
+            critique="Focus on work.",
+        ),
+    )
 
-    def always_503(**kwargs: Any) -> Any:
-        called_models.append(kwargs["model"])
-        raise _make_status_error(InternalServerError, 503, "Service Unavailable")
+    result = app.guarded_business_chat("Tell me a recipe.")
+    assert result == SAFE_WORK_FALLBACK
 
-    monkeypatch.setattr(app.client.chat.completions, "create", always_503)
-    monkeypatch.setattr(app.time, "sleep", lambda d: slept_durations.append(d))
 
-    reply = app.guarded_business_chat("Tell me about Ajhar's LangGraph automation services.")
+def test_guarded_business_chat_catches_upstream_api_exceptions_gracefully(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If the OpenAI API raises a connection or rate limit error, fail gracefully to SAFE_WORK_FALLBACK."""
 
-    assert reply == SAFE_WORK_FALLBACK
-    assert len(called_models) == 2 * app.MAX_API_RETRIES
-    assert len(slept_durations) == app.MAX_API_RETRIES - 1
+    def mock_generator_raising(*args, **kwargs) -> str:
+        raise RuntimeError("OpenAI rate limit or network timeout")
+
+    monkeypatch.setattr(app, "run_generator_agent", mock_generator_raising)
+
+    result = app.guarded_business_chat("Hello")
+    assert result == SAFE_WORK_FALLBACK
+
+
+def test_evaluate_candidate_reply_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`evaluate_candidate_reply` parses WorkEvaluationResult and enforces pass criteria."""
+    fake_output = WorkEvaluationResult(
+        is_strictly_work_related=True,
+        is_grounded_and_accurate=True,
+        approved=True,
+        reasoning="Complies.",
+    )
+
+    mock_run_result = MagicMock()
+    mock_run_result.final_output = fake_output
+
+    monkeypatch.setattr(app.Runner, "run_sync", lambda agent, prompt: mock_run_result)
+
+    res = app.evaluate_candidate_reply("query", "reply")
+    assert res.approved is True
+    assert res.is_strictly_work_related is True
