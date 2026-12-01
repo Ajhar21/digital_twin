@@ -44,8 +44,8 @@ flowchart TD
     Context["context.py\ntwin/ (linkedin.pdf, summary.txt, business_services.md)"] -->|"System Prompts"| App
     Styles["styles.py\nCustom CSS, Branding & Starter Prompts"] -->|"Gradio UI Config"| App
 
-    App --> Session[("SQLiteSession\nchat_sessions.db")]
-    Session --> Runner["Runner.run_sync"]
+    App --> Session[("SQLiteSession\nchat_sessions.db (auto-closed)")]
+    Session --> Runner["await Runner.run (async)"]
     Runner --> Generator["Primary Generator Agent\n(gpt-4o-mini + SQLiteSession)"]
 
     subgraph ToolLoop ["Native OpenAI Agent SDK Tools"]
@@ -164,10 +164,11 @@ Render's Free-tier Web Service uses an **ephemeral filesystem**: whenever a cont
 
 | Environment Variable | Required | Default / Example | Purpose |
 | :--- | :--- | :--- | :--- |
-| `GOOGLE_API_KEY` | **Yes** | `AIzaSy...` | Google Gemini API key for Generator & Evaluator LLMs |
+| `OPENAI_API_KEY` | **Yes** | `your_openai_api_key_here` | OpenAI API key for Generator & Compliance Evaluator Agents |
 | `PYTHONDONTWRITEBYTECODE` | **Yes** | `1` | Prevents `__pycache__` creation in the container |
-| `GEMINI_MODEL` | Optional | `gemini-2.5-flash` | Primary Gemini model identifier |
-| `GEMINI_FALLBACK_MODELS` | Optional | `gemini-2.5-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite` | Ordered failover chain when a model returns HTTP 503/429 |
+| `OPENAI_MODEL` | Optional | `gpt-4o-mini` | Primary Generator Agent model identifier |
+| `OPENAI_EVAL_MODEL` | Optional | `gpt-4.1-mini` | Compliance Evaluator Agent model identifier |
+| `CHAT_DB_PATH` | Optional | `chat_sessions.db` | SQLite database file path for `SQLiteSession` multi-turn memory |
 | `PUSHOVER_USER` | Optional | `u12345...` (30 chars) | Pushover User Key for real-time lead/question notifications |
 | `PUSHOVER_TOKEN` | Optional | `a12345...` (30 chars) | Pushover Application API Token |
 | `PUSHOVER_ENABLED` | Optional | `true` (`false` to disable) | Feature toggle; falls back cleanly to `NullNotifier` when `false` |
