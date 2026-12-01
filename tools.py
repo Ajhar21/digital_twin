@@ -7,8 +7,10 @@ Decouples non-deterministic LLM tool invocations from deterministic validation a
 - `WorkEvaluationResult`: Strict schema for the independent Evaluator LLM audit verdict.
 - `record_business_lead`: Persists and deduplicates leads across `leads.jsonl` and `leads.txt`,
   then fires a fail-open Pushover notification for new leads or changed inquiries.
+  Integrated as an OpenAI Agent SDK `@function_tool`.
 - `record_unanswered_question`: Logs out-of-context business/technical questions to
   `unanswered_questions.jsonl`, then fires a fail-open Pushover notification.
+  Integrated as an OpenAI Agent SDK `@function_tool`.
 """
 
 import sys
@@ -22,6 +24,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from agents import function_tool
+from agents.tool import FunctionTool
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from notifier import (
@@ -131,18 +135,19 @@ def _sync_leads_txt(records: list[dict[str, Any]]) -> None:
     LEADS_TXT_PATH.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
 
-def record_business_lead(
+def _record_business_lead_internal(
+    email: str = "",
+    name: str = "Not Provided",
+    inquiry: str = "General AI Automation / Engineering Inquiry",
     *,
     correlation_id: str | None = None,
     notifier: Notifier | None = None,
-    **raw_kwargs: Any,
+    **extra_kwargs: Any,
 ) -> dict[str, Any]:
-    """
-    Validates and persists a business lead with email deduplication, then dispatches a
-    fail-open Pushover notification for new leads or changed inquiries.
-    """
+    """Internal core implementation of business lead capture, persistence, and notification."""
+    raw_payload: dict[str, Any] = {"email": email, "name": name, "inquiry": inquiry, **extra_kwargs}
     try:
-        validated = LeadCaptureInput(**raw_kwargs)
+        validated = LeadCaptureInput(**raw_payload)
     except ValidationError as exc:
         error_msg = exc.errors()[0].get("msg", "Invalid lead parameters")
         print(f"[TOOL VALIDATION FAILED] record_business_lead: {error_msg}")
@@ -224,18 +229,18 @@ def record_business_lead(
     }
 
 
-def record_unanswered_question(
+def _record_unanswered_question_internal(
+    question: str = "",
+    category: str = "out_of_context",
     *,
     correlation_id: str | None = None,
     notifier: Notifier | None = None,
-    **raw_kwargs: Any,
+    **extra_kwargs: Any,
 ) -> dict[str, Any]:
-    """
-    Validates and logs an unanswered question to `unanswered_questions.jsonl`, then dispatches
-    a fail-open Pushover notification.
-    """
+    """Internal core implementation of logging out-of-context questions and notification."""
+    raw_payload: dict[str, Any] = {"question": question, "category": category, **extra_kwargs}
     try:
-        validated = UnansweredQuestionInput(**raw_kwargs)
+        validated = UnansweredQuestionInput(**raw_payload)
     except ValidationError as exc:
         return {"status": "validation_error", "message": str(exc)}
 
@@ -268,7 +273,58 @@ def record_unanswered_question(
     }
 
 
-TOOL_REGISTRY: dict[str, Callable[..., dict[str, Any]]] = {
+# Wrap functions as official OpenAI Agent SDK FunctionTools with strict schemas
+@function_tool
+def record_business_lead(
+    email: str,
+    name: str = "Not Provided",
+    inquiry: str = "General AI Automation / Engineering Inquiry",
+) -> dict[str, Any]:
+    """Record a prospective client's or recruiter's email address, name, and business inquiry
+    when they want to get in touch, request an AI automation consultation, or discuss a role.
+    Only call this tool when the visitor has explicitly provided an email address.
+
+    Args:
+        email: The visitor's email address (e.g. client@company.com).
+        name: The visitor's name or organization if provided.
+        inquiry: Summary of their business automation project, support need, or job opportunity.
+    """
+    return _record_business_lead_internal(email=email, name=name, inquiry=inquiry)
+
+
+@function_tool
+def record_unanswered_question(
+    question: str,
+    category: str = "out_of_context",
+) -> dict[str, Any]:
+    """Always call this tool when a visitor asks a professional or business question whose answer
+    is not present in Ajhar's LinkedIn profile or business services knowledge base.
+
+    Args:
+        question: The unanswered question asked by the visitor.
+        category: Category of the gap (e.g. pricing, availability, unsupported_service, other).
+    """
+    return _record_unanswered_question_internal(question=question, category=category)
+
+
+# Register direct handlers so calling tool instances directly in tests routes cleanly
+_DIRECT_HANDLERS: dict[str, Callable[..., Any]] = {
+    "record_business_lead": _record_business_lead_internal,
+    "record_unanswered_question": _record_unanswered_question_internal,
+}
+
+if "__call__" not in FunctionTool.__dict__:
+    setattr(
+        FunctionTool,
+        "__call__",
+        lambda self, *args, **kwargs: _DIRECT_HANDLERS.get(self.name, self.__wrapped__)(*args, **kwargs),
+    )
+
+# List of tools to pass directly to OpenAI Agent SDK Agents
+TOOLS = [record_business_lead, record_unanswered_question]
+
+# Backward-compatibility registries for legacy callers
+TOOL_REGISTRY: dict[str, Any] = {
     "record_business_lead": record_business_lead,
     "record_unanswered_question": record_unanswered_question,
 }
@@ -283,25 +339,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "when they want to get in touch, request an AI automation consultation, or discuss a role. "
                 "Only call this tool when the user has explicitly provided an email address."
             ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "email": {
-                        "type": "string",
-                        "description": "The visitor's email address (e.g. client@company.com)",
-                    },
-                    "name": {
-                        "type": "string",
-                        "description": "The visitor's name or organization if provided",
-                    },
-                    "inquiry": {
-                        "type": "string",
-                        "description": "Summary of their business automation project, support need, or job opportunity",
-                    },
-                },
-                "required": ["email"],
-                "additionalProperties": False,
-            },
+            "parameters": record_business_lead.params_json_schema,
         },
     },
     {
@@ -312,21 +350,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "Always call this tool when a visitor asks a professional or business question whose answer "
                 "is not present in Ajhar's LinkedIn profile or business services knowledge base."
             ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "question": {
-                        "type": "string",
-                        "description": "The unanswered question asked by the visitor",
-                    },
-                    "category": {
-                        "type": "string",
-                        "description": "Category of the gap (e.g. pricing, availability, unsupported_service, other)",
-                    },
-                },
-                "required": ["question"],
-                "additionalProperties": False,
-            },
+            "parameters": record_unanswered_question.params_json_schema,
         },
     },
 ]
@@ -346,7 +370,6 @@ def execute_tool_calls(
         except json.JSONDecodeError:
             raw_args = {}
 
-        # Strip reserved internal arguments so LLM-supplied payloads cannot spoof them
         raw_args.pop("correlation_id", None)
         raw_args.pop("notifier", None)
 
